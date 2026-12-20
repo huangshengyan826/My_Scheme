@@ -87,6 +87,15 @@ namespace {
 
     bool equal_datum(const Datum& a, const Datum& b)
     {
+        const bool a_is_number = ( a.getType() == Datum_Type::D_Integer || a.getType() == Datum_Type::D_Rational );
+        const bool b_is_number = ( b.getType() == Datum_Type::D_Integer || b.getType() == Datum_Type::D_Rational );
+
+        if (a_is_number && b_is_number) {
+            Number na = to_number(a);
+            Number nb = to_number(b);
+            return na.num * nb.den == nb.num * na.den;
+        }
+
         if (a.getType() != b.getType()) {
             return false;
         }
@@ -99,9 +108,9 @@ namespace {
             return std::static_pointer_cast<IntegerDatum>(a.base)->value ==
                    std::static_pointer_cast<IntegerDatum>(b.base)->value;
         case Datum_Type::D_Rational: {
-            auto pa = std::static_pointer_cast<RationalNumberDatum>(a.base)->value;
-            auto pb = std::static_pointer_cast<RationalNumberDatum>(b.base)->value;
-            return pa.first == pb.first && pa.second == pb.second;
+            Number na = to_number(a);
+            Number nb = to_number(b);
+            return na.num * nb.den == nb.num * na.den;
         }
         case Datum_Type::D_Character:
             return std::static_pointer_cast<CharacterDatum>(a.base)->value ==

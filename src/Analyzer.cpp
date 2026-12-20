@@ -19,23 +19,30 @@ namespace AST {
         using namespace Datum_Utility;
         using Evaluator::EvalResult;
 
+        /*
         [[noreturn]] void eval_not_implemented()
         {
             throw std::logic_error("TODO Evaluation: AST eval is not implemented");
-        }
+        } */
 
         class LiteralNode : public ASTNodeBase {
         public:
             Datum value;
             explicit LiteralNode(Datum v) : value(std::move(v)) {}
-            EvalResult eval(Frame::Env&, bool) const override { eval_not_implemented(); }
+            EvalResult eval(Frame::Env&, bool) const override {
+                // eval_not_implemented();
+                return EvalResult(value);
+            }
         };
 
         class QuoteNode : public ASTNodeBase {
         public:
             Datum value;
             explicit QuoteNode(Datum v) : value(std::move(v)) {}
-            EvalResult eval(Frame::Env&, bool) const override { eval_not_implemented(); }
+            EvalResult eval(Frame::Env&, bool) const override {
+                //eval_not_implemented();
+                return EvalResult(value);
+            }
         };
 
         class VariableNode : public ASTNodeBase {
@@ -43,7 +50,10 @@ namespace AST {
             int depth;
             int index;
             VariableNode(int d, int i) : depth(d), index(i) {}
-            EvalResult eval(Frame::Env&, bool) const override { eval_not_implemented(); }
+            EvalResult eval(Frame::Env& env, bool) const override {
+                // eval_not_implemented();
+                return EvalResult(env.get(depth, index));
+            }
         };
 
         class IfNode : public ASTNodeBase {
@@ -52,14 +62,29 @@ namespace AST {
             ASTNode consequent;
             std::optional<ASTNode> alternative;
             IfNode(ASTNode t, ASTNode c, std::optional<ASTNode> a) : test(std::move(t)), consequent(std::move(c)), alternative(std::move(a)) {}
-            EvalResult eval(Frame::Env&, bool) const override { eval_not_implemented(); }
+            EvalResult eval(Frame::Env& env, bool tail_position) const override {
+                // eval_not_implemented();
+                Datum condition = std::get<Datum>(test->eval(env, false).result);
+                if (condition.getType() == Datum_Type::D_Boolean && !std::static_pointer_cast<BooleanDatum>(condition.base)->value) {
+                    if (alternative) {
+                        return (*alternative)->eval(env, tail_position);
+                    }
+                    return EvalResult(Datum(std::make_shared<VoidDatum>()));
+                }
+                return consequent->eval(env, tail_position);
+            }
         };
 
         class BeginNode : public ASTNodeBase {
         public:
             std::vector<ASTNode> exprs;
             explicit BeginNode(std::vector<ASTNode> e) : exprs(std::move(e)) {}
-            EvalResult eval(Frame::Env&, bool) const override { eval_not_implemented(); }
+            EvalResult eval(Frame::Env& env, bool tail_position) const override {
+                // eval_not_implemented();
+                for (size_t i = 0; i + 1 < exprs.size(); i++) {
+                    (void)exprs[i]->eval(env, false);
+                }
+                return exprs.back()->eval(env, tail_position);}
         };
 
         class DefineNode : public ASTNodeBase {
@@ -67,7 +92,12 @@ namespace AST {
             int index;
             ASTNode value;
             DefineNode(int i, ASTNode v) : index(i), value(std::move(v)) {}
-            EvalResult eval(Frame::Env&, bool) const override { eval_not_implemented(); }
+            EvalResult eval(Frame::Env& env, bool) const override {
+                // eval_not_implemented();
+                Datum val = std::get<Datum>(value->eval(env, false).result);
+                env.add(val);
+                return EvalResult(Datum(std::make_shared<VoidDatum>()));
+            }
         };
 
         class SetNode : public ASTNodeBase {
@@ -76,7 +106,12 @@ namespace AST {
             int index;
             ASTNode value;
             SetNode(int d, int i, ASTNode v) : depth(d), index(i), value(std::move(v)) {}
-            EvalResult eval(Frame::Env&, bool) const override { eval_not_implemented(); }
+            EvalResult eval(Frame::Env& env, bool) const override {
+                // eval_not_implemented();
+                Datum val = std::get<Datum>(value->eval(env, false).result);
+                env.set(depth, index, val);
+                return EvalResult(Datum(std::make_shared<VoidDatum>()));
+            }
         };
 
         class LambdaNode : public ASTNodeBase {
@@ -86,7 +121,11 @@ namespace AST {
             std::vector<ASTNode> body;
             LambdaNode(std::vector<std::string> p, std::optional<std::string> r, std::vector<ASTNode> b)
                 : parameters(std::move(p)), rest_parameter(std::move(r)), body(std::move(b)) {}
-            EvalResult eval(Frame::Env&, bool) const override { eval_not_implemented(); }
+            EvalResult eval(Frame::Env& env, bool) const override {
+                // eval_not_implemented();
+                auto closure = std::make_shared<Evaluator::ClosureProcedure>(parameters, rest_parameter, body, env.shared_from_this());
+                return EvalResult(Datum(closure));
+            }
         };
 
         class CallNode : public ASTNodeBase {
@@ -94,7 +133,16 @@ namespace AST {
             ASTNode op;
             std::vector<ASTNode> args;
             CallNode(ASTNode o, std::vector<ASTNode> a) : op(std::move(o)), args(std::move(a)) {}
-            EvalResult eval(Frame::Env&, bool) const override { eval_not_implemented(); }
+            EvalResult eval(Frame::Env& env, bool) const override {
+                // eval_not_implemented();
+                Datum procedure = std::get<Datum>(op->eval(env, false).result);
+                std::vector<Datum> evaluated;
+                evaluated.reserve(args.size());
+                for (const auto& arg : args) {
+                    evaluated.push_back(std::get<Datum>(arg->eval(env, false).result));
+                }
+                return EvalResult(Evaluator::apply(procedure, evaluated, env));
+            }
         };
 
         std::vector<Datum> list_elements(const Datum& datum, Datum& tail)

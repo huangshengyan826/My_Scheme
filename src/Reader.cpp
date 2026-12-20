@@ -201,20 +201,21 @@ namespace Lexer {
                 return std::nullopt;
             }
 
-            if (*num > std::numeric_limits<int>::max() || *den > std::numeric_limits<int>::max()) {
+            if (*den > std::numeric_limits<int>::max()) {
                 return std::nullopt;
             }
 
             long long n = negative ? -(*num) : *num;
+            if (n < std::numeric_limits<int>::min() || n > std::numeric_limits<int>::max()) {
+                return std::nullopt;
+            }
+
             long long d = *den;
             long long g = std::gcd(n < 0 ? -n : n, d);
 
             n /= g;
             d /= g;
-            if (d < 0) {
-                n = -n; d = -d;
-            }
-            if (n < std::numeric_limits<int>::min() || n > std::numeric_limits<int>::max() || d > std::numeric_limits<int>::max()) {
+            if (d > std::numeric_limits<int>::max()) {
                 return std::nullopt;
             }
 
