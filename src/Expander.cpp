@@ -30,10 +30,45 @@ namespace Expander {
             std::vector<Capture> items;
         };
 
+        using Bindings = std::unordered_map<std::string, Capture>;
+
+        static bool capture_equal(const Capture& a, const Capture& b)
+        {
+            if (a.is_list != b.is_list) {
+                return false;
+            }
+            if (!a.is_list) {
+                return equal_datums(a.datum, b.datum);
+            }
+            if (a.items.size() != b.items.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < a.items.size(); i++)
+                if (!capture_equal(a.items[i], b.items[i])) {
+                    return false;
+                }
+            return true;
+        }
+
+        static bool merge_bindings(Bindings& into, const Bindings& from)
+        {
+            for (const auto& kv : from) {
+                auto it = into.find(kv.first);
+                if (it == into.end()) {
+                    into[kv.first] = kv.second;
+                }
+                else if (!capture_equal(it->second, kv.second)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
         std::unordered_map<std::string, Macro> macros;
         bool seen_ordinary = false;
         int gensym_counter = 0;
         std::unordered_map<std::string, std::string> aliases;
+        std::unordered_map<std::string, std::string> hygiene_map;
 
         static Datum make_symbol(const std::string& s)
         {
@@ -132,8 +167,6 @@ namespace Expander {
             }
         }
 
-        using Bindings = std::unordered_map<std::string, Capture>;
-
         bool is_pattern_var(const Datum& d, const std::unordered_set<std::string>& lit_set) const
         {
             if (!is_symbol(d)) {
@@ -161,101 +194,6 @@ namespace Expander {
             }
         }
 
-        bool contains_ellipsis_in_list(const std::vector<Datum>& items, size_t& ellipsis_pos) const
-        {
-            for (size_t i = 0; i < items.size(); i++) {
-                if (is_ellipsis(items[i])) {
-                    if (i == 0) {
-                        return false;
-                    }
-                    ellipsis_pos = i;
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        bool match_list_pattern(const std::vector<Datum>& pat_items, const Datum& pat_tail,
-                                const std::vector<Datum>& in_items, const Datum& in_tail,
-                                const std::unordered_set<std::string>& lit_set,
-                                Bindings& bindings) const
-        {
-            size_t ellipsis_pos = 0;
-            bool has_ellipsis = contains_ellipsis_in_list(pat_items, ellipsis_pos);
-
-            if (!has_ellipsis) {
-                if (pat_items.size() != in_items.size()) {
-                    return false;
-                }
-                for (size_t i = 0; i < pat_items.size(); i++) {
-                    if (!match_pattern(pat_items[i], in_items[i], lit_set, bindings)) {
-                        return false;
-                    }
-                }
-                return match_pattern(pat_tail, in_tail, lit_set, bindings);
-            }
-
-            const size_t fixed_prefix = ellipsis_pos - 1;
-            const size_t fixed_suffix = pat_items.size() - ellipsis_pos - 1;
-            if (in_items.size() < fixed_prefix + fixed_suffix) {
-                return false;
-            }
-
-            for (size_t i = 0; i < fixed_prefix; i++) {
-                if (!match_pattern(pat_items[i], in_items[i], lit_set, bindings)) {
-                    return false;
-                }
-            }
-
-            const size_t rep_count = in_items.size() - fixed_prefix - fixed_suffix;
-            const Datum& rep_pat = pat_items[fixed_prefix];
-
-            std::vector<std::string> rep_vars;
-            collect_pattern_vars(rep_pat, lit_set, rep_vars);
-            std::unordered_map<std::string, std::vector<Datum>> captured_lists;
-
-            for (size_t i = 0; i < rep_count; i++) {
-                Bindings sub;
-                if (!match_pattern(rep_pat, in_items[fixed_prefix + i], lit_set, sub)) {
-                    return false;
-                }
-                for (const auto& var : rep_vars) {
-                    auto it = sub.find(var);
-                    if (it == sub.end()) {
-                        return false;
-                    }
-                    if (it->second.is_list) {
-                        return false;
-                    }
-                    captured_lists[var].push_back(it->second.datum);
-                }
-            }
-
-            for (const auto& var : rep_vars) {
-                Capture c;
-                c.is_list = true;
-                for (const auto& d : captured_lists[var]) {
-                    Capture item;
-                    item.datum = d;
-                    c.items.push_back(item);
-                }
-                
-                auto [it, inserted] = bindings.emplace(var, c);
-                if (!inserted) {
-                    return false;
-                }
-            }
-
-            for (size_t i = 0; i < fixed_suffix; i++) {
-                if (!match_pattern(pat_items[ellipsis_pos + 1 + i],
-                                   in_items[in_items.size() - fixed_suffix + i],
-                                   lit_set, bindings)) {
-                    return false;
-                }
-            }
-            return match_pattern(pat_tail, in_tail, lit_set, bindings);
-        }
-
         bool match_pattern(const Datum& pat, const Datum& input,
                            const std::unordered_set<std::string>& lit_set,
                            Bindings& bindings) const
@@ -263,21 +201,23 @@ namespace Expander {
             if (is_wildcard(pat)) {
                 return true;
             }
-
             if (is_symbol(pat)) {
                 if (is_ellipsis(pat)) {
                     return false;
                 }
+
                 const std::string& s = sym_name(pat);
                 if (lit_set.count(s)) {
                     return is_symbol(input) && sym_name(input) == s;
                 }
+
                 Capture c;
                 c.datum = input;
                 auto [it, inserted] = bindings.emplace(s, c);
                 if (!inserted) {
                     return !it->second.is_list && equal_datums(it->second.datum, input);
                 }
+
                 return true;
             }
 
@@ -293,21 +233,90 @@ namespace Expander {
                 std::vector<Datum> pat_items;
                 Datum pat_tail(NilAccessor::nil_datum());
                 split_list(pat, pat_items, pat_tail);
-
                 std::vector<Datum> in_items;
                 Datum in_tail(NilAccessor::nil_datum());
                 split_list(input, in_items, in_tail);
 
-                return match_list_pattern(pat_items, pat_tail, in_items, in_tail, lit_set, bindings);
+                size_t ellipsis_pos = 0;
+                bool has_ellipsis = false;
+                for (size_t i = 0; i < pat_items.size(); i++) {
+                    if (is_ellipsis(pat_items[i])) {
+                        has_ellipsis = true;
+                        ellipsis_pos = i;
+                        break;
+                    }
+                }
+
+                if (!has_ellipsis) {
+                    if (pat_items.size() != in_items.size()) {
+                        return false;
+                    }
+                    for (size_t i = 0; i < pat_items.size(); i++) {
+                        if (!match_pattern(pat_items[i], in_items[i], lit_set, bindings)) {
+                            return false;
+                        }
+                    }
+                    return match_pattern(pat_tail, in_tail, lit_set, bindings);
+                }
+
+                const size_t fixed_prefix = ellipsis_pos - 1;
+                const size_t fixed_suffix = pat_items.size() - ellipsis_pos - 1;
+                if (in_items.size() < fixed_prefix + fixed_suffix) {
+                    return false;
+                }
+
+                for (size_t i = 0; i < fixed_prefix; i++)
+                    if (!match_pattern(pat_items[i], in_items[i], lit_set, bindings)) {
+                        return false;
+                    }
+
+                const size_t rep_count = in_items.size() - fixed_prefix - fixed_suffix;
+                const Datum& rep_pat = pat_items[fixed_prefix];
+
+                std::vector<std::string> rep_vars;
+                collect_pattern_vars(rep_pat, lit_set, rep_vars);
+
+                std::unordered_map<std::string, std::vector<Capture>> captured_lists;
+                for (size_t i = 0; i < rep_count; i++) {
+                    Bindings sub;
+                    if (!match_pattern(rep_pat, in_items[fixed_prefix + i], lit_set, sub)) {
+                        return false;
+                    }
+                    for (const auto& var : rep_vars) {
+                        auto it = sub.find(var);
+                        if (it == sub.end()) {
+                            return false;
+                        }
+
+                        captured_lists[var].push_back(it->second);
+                    }
+                }
+
+                for (const auto& var : rep_vars) {
+                    Capture c;
+                    c.is_list = true;
+                    c.items = std::move(captured_lists[var]);
+                    auto [it, inserted] = bindings.emplace(var, c);
+                    if (!inserted) {
+                        return false;
+                    }
+                }
+
+                for (size_t i = 0; i < fixed_suffix; i++) {
+                    if (!match_pattern(pat_items[ellipsis_pos + 1 + i], in_items[in_items.size() - fixed_suffix + i], lit_set, bindings)) {
+                        return false;
+                    }
+                }
+                return match_pattern(pat_tail, in_tail, lit_set, bindings);
             }
-            
             return equal_datums(pat, input);
         }
 
-        Datum instantiate(const Datum& templ, const Bindings& bindings)
+        Datum instantiate(const Datum& templ, const Bindings& bindings, int ellipsis_depth = 0)
         {
             if (is_symbol(templ)) {
                 const std::string& s = sym_name(templ);
+
                 if (is_ellipsis(templ)) {
                     throw SchemeException::Expander_Error("Misplaced ellipsis in template");
                 }
@@ -318,6 +327,11 @@ namespace Expander {
                         throw SchemeException::Expander_Error("Pattern variable used without ellipsis");
                     }
                     return it->second.datum;
+                }
+
+                auto hm = hygiene_map.find(s);
+                if (hm != hygiene_map.end()) {
+                    return make_symbol(hm->second);
                 }
 
                 return templ;
@@ -333,14 +347,22 @@ namespace Expander {
                 split_list(templ, items, tail);
 
                 std::vector<Datum> out;
-                Datum out_tail(NilAccessor::nil_datum());
-
                 size_t i = 0;
                 while (i < items.size()) {
-                    if (i + 1 < items.size() && is_ellipsis(items[i + 1])) {
+                    size_t ell_count = 0;
+                    size_t j = i + 1;
+                    while (j < items.size() && is_ellipsis(items[j])) {
+                        ++ell_count;
+                        ++j;
+                    }
+
+                    if (ell_count == 0) {
+                        out.push_back(instantiate(items[i], bindings, ellipsis_depth));
+                        ++i;
+                    }
+                    else {
                         std::vector<std::string> vars;
                         collect_pattern_vars(items[i], {}, vars);
-
                         std::vector<std::string> list_vars;
                         size_t rep_count = 0;
                         bool found = false;
@@ -349,38 +371,36 @@ namespace Expander {
                             if (it != bindings.end() && it->second.is_list) {
                                 list_vars.push_back(v);
                                 if (!found) {
-                                    rep_count = it->second.items.size(); found = true;
+                                    rep_count = it->second.items.size();
+                                    found = true;
                                 }
                                 else if (rep_count != it->second.items.size()) {
                                     throw SchemeException::Expander_Error("Mismatched ellipsis lengths");
                                 }
                             }
                         }
-
                         if (!found) {
                             throw SchemeException::Expander_Error("Ellipsis without repeated pattern variable");
                         }
 
+                        std::vector<Datum> layer;
                         for (size_t k = 0; k < rep_count; k++) {
                             Bindings sub = bindings;
                             for (const auto& v : list_vars) {
-                                Capture c;
-                                c.datum = bindings.at(v).items[k].datum;
-                                sub[v] = c;
+                                sub[v] = bindings.at(v).items[k];
                             }
-
-                            out.push_back(instantiate(items[i], sub));
+                            layer.push_back(instantiate(items[i], sub, ellipsis_depth + 1));
                         }
 
-                        i += 2;
-                    }
-                    else {
-                        out.push_back(instantiate(items[i], bindings));
-                        ++i;
+                        for (auto& d : layer) {
+                            out.push_back(d);
+                        }
+
+                        i = j;
                     }
                 }
 
-                out_tail = instantiate(tail, bindings);
+                Datum out_tail = instantiate(tail, bindings, ellipsis_depth);
                 return make_list(out, out_tail);
             }
 
@@ -653,7 +673,54 @@ namespace Expander {
                         
                         Bindings bindings;
                         if (match_pattern(pat_args, in_args, lit_set, bindings)) {
+                            hygiene_map.clear();
+                            std::vector<std::string> bound;
+                            std::vector<Datum> stack{rule.templ};
+
+                            while (!stack.empty()) {
+                                Datum cur = stack.back();
+                                stack.pop_back();
+
+                                if (!is_pair(cur)) {
+                                    continue;
+                                }
+
+                                std::vector<Datum> cur_items;
+                                Datum cur_tail(NilAccessor::nil_datum());
+                                split_list(cur, cur_items, cur_tail);
+
+                                if (!cur_items.empty() && is_symbol(cur_items[0]) && sym_name(cur_items[0]) == "let" && cur_items.size() >= 2) {
+                                    std::vector<Datum> binds;
+                                    Datum btail(NilAccessor::nil_datum());
+                                    split_list(cur_items[1], binds, btail);
+
+                                    for (const auto& b : binds) {
+                                        std::vector<Datum> pair;
+                                        Datum ptail(NilAccessor::nil_datum());
+                                        split_list(b, pair, ptail);
+                                        if (!pair.empty() && is_symbol(pair[0])) {
+                                            bound.push_back(sym_name(pair[0]));
+                                        }
+                                    }
+                                }
+
+                                for (const auto& x : cur_items) {
+                                    stack.push_back(x);
+                                }
+
+                                if (!is_nil(cur_tail)) {
+                                    stack.push_back(cur_tail);
+                                }
+                            }
+
+                            for (const auto& name : bound) {
+                                std::string fresh = name + "__" + std::to_string(gensym_counter++);
+                                hygiene_map[name] = fresh;
+                                aliases[fresh] = name;
+                            }
+                            
                             Datum expanded = instantiate(rule.templ, bindings);
+                            hygiene_map.clear();
                             return expand_datum(expanded, depth + 1);
                         }
                     }
