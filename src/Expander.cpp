@@ -131,6 +131,26 @@ namespace Expander {
         }
         static bool equal_datums(const Datum& a, const Datum& b)
         {
+            const bool a_num = a.getType() == Datum_Type::D_Integer ||
+                               a.getType() == Datum_Type::D_Rational;
+            const bool b_num = b.getType() == Datum_Type::D_Integer ||
+                               b.getType() == Datum_Type::D_Rational;
+
+            if (a_num && b_num) {
+                auto fraction = [](const Datum& d) -> std::pair<long long, long long> {
+                    if (d.getType() == Datum_Type::D_Integer) {
+                        return {std::static_pointer_cast<IntegerDatum>(d.base)->value, 1};
+                    }
+
+                    auto p = std::static_pointer_cast<RationalNumberDatum>(d.base)->value;
+                    return {p.first, p.second};
+                };
+                
+                auto pa = fraction(a);
+                auto pb = fraction(b);
+                return pa.first * pb.second == pb.first * pa.second;
+            }
+
             if (a.getType() != b.getType()) {
                 return false;
             }
@@ -192,6 +212,116 @@ namespace Expander {
                 collect_pattern_vars(p->value.first, lit_set, out);
                 collect_pattern_vars(p->value.second, lit_set, out);
             }
+        }
+
+        static bool is_core_keyword(const std::string& s)
+        {
+            return s == "quote" || s == "if" || s == "begin" || s == "define" ||
+                   s == "set!" || s == "lambda" || s == "let" || s == "letrec" ||
+                   s == "cond" || s == "and" || s == "or" || s == "else" ||
+                   s == "=>" || s == "define-syntax" || s == "syntax-rules";
+        }
+
+        static bool is_quote_form(const Datum& d)
+        {
+            return head_is(d, "quote");
+        }
+
+        static void collect_formals(const Datum& formals, std::vector<std::string>& out)
+        {
+            if (is_symbol(formals)) {
+                out.push_back(sym_name(formals));
+                return;
+            }
+
+            if (!is_pair(formals)) {
+                return;
+            }
+
+            Datum cur = formals;
+            while (is_pair(cur)) {
+                auto p = std::static_pointer_cast<PairDatum>(cur.base);
+                if (is_symbol(p->value.first)) {
+                    out.push_back(sym_name(p->value.first));
+                }
+                cur = p->value.second;
+            }
+
+            if (is_symbol(cur)) {
+                out.push_back(sym_name(cur));
+            }
+        }
+
+        // 找出模板中由 let / letrec / lambda 引入的绑定名
+        static void collect_template_binders(const Datum& t, std::vector<std::string>& out)
+        {
+            if (!is_pair(t)) {
+                return;
+            }
+
+            if (is_quote_form(t)) {
+                return;
+            }
+
+            std::vector<Datum> items;
+            Datum tail(NilAccessor::nil_datum());
+            split_list(t, items, tail);
+
+            if (!items.empty() && is_symbol(items[0])) {
+                const std::string head = sym_name(items[0]);
+                if ((head == "let" || head == "letrec") && items.size() >= 2) {
+                    std::vector<Datum> bindings;
+                    Datum btail(NilAccessor::nil_datum());
+                    split_list(items[1], bindings, btail);
+
+                    for (const auto& b : bindings) {
+                        std::vector<Datum> pair;
+                        Datum ptail(NilAccessor::nil_datum());
+                        split_list(b, pair, ptail);
+
+                        if (!pair.empty() && is_symbol(pair[0])) {
+                            out.push_back(sym_name(pair[0]));
+                        }
+                    }
+                }
+                else if (head == "lambda" && items.size() >= 2) {
+                    collect_formals(items[1], out);
+                }
+            }
+
+            for (const auto& item : items) {
+                collect_template_binders(item, out);
+            }
+            if (!is_nil(tail)) {
+                collect_template_binders(tail, out);
+            }
+        }
+
+        // 找出模板中的自由标识符：不是模式变量、不是模板自己绑定的名字、不是核心语法/宏名，且不在 quote 数据中
+        void collect_template_free(const Datum& t, const Bindings& bindings,
+                                   const std::unordered_set<std::string>& bound,
+                                   const std::unordered_set<std::string>& reserved,
+                                   std::vector<std::string>& out) const
+        {
+            if (is_symbol(t)) {
+                const std::string s = sym_name(t);
+
+                if (s == "..." || s == "_" || bindings.count(s) ||
+                    bound.count(s) || reserved.count(s) || is_core_keyword(s)) {
+                    return;
+                }
+
+                out.push_back(s);
+                return;
+            }
+
+            if (!is_pair(t) || is_quote_form(t)) {
+                return;
+            }
+
+            auto p = std::static_pointer_cast<PairDatum>(t.base);
+            collect_template_free(p->value.first, bindings, bound, reserved, out);
+            collect_template_free(p->value.second, bindings, bound, reserved, out);
         }
 
         bool match_pattern(const Datum& pat, const Datum& input,
@@ -312,7 +442,7 @@ namespace Expander {
             return equal_datums(pat, input);
         }
 
-        Datum instantiate(const Datum& templ, const Bindings& bindings, int ellipsis_depth = 0)
+        Datum instantiate(const Datum& templ, const Bindings& bindings, int ellipsis_depth = 0, bool quoted = false)
         {
             if (is_symbol(templ)) {
                 const std::string& s = sym_name(templ);
@@ -327,6 +457,11 @@ namespace Expander {
                         throw SchemeException::Expander_Error("Pattern variable used without ellipsis");
                     }
                     return it->second.datum;
+                }
+
+                // quote 数据中的符号为数据，不做卫生性重命名
+                if (quoted) {
+                    return templ;
                 }
 
                 auto hm = hygiene_map.find(s);
@@ -346,6 +481,12 @@ namespace Expander {
                 Datum tail(NilAccessor::nil_datum());
                 split_list(templ, items, tail);
 
+                const bool quote_form = !quoted && !items.empty() && is_symbol(items[0]) && sym_name(items[0]) == "quote";
+
+                auto is_quoted_position = [&](size_t index) {
+                    return quoted || (quote_form && index >= 1);
+                };
+
                 std::vector<Datum> out;
                 size_t i = 0;
                 while (i < items.size()) {
@@ -357,12 +498,13 @@ namespace Expander {
                     }
 
                     if (ell_count == 0) {
-                        out.push_back(instantiate(items[i], bindings, ellipsis_depth));
+                        out.push_back(instantiate(items[i], bindings, ellipsis_depth, is_quoted_position(i)));
                         ++i;
                     }
                     else {
                         std::vector<std::string> vars;
                         collect_pattern_vars(items[i], {}, vars);
+
                         std::vector<std::string> list_vars;
                         size_t rep_count = 0;
                         bool found = false;
@@ -370,26 +512,30 @@ namespace Expander {
                             auto it = bindings.find(v);
                             if (it != bindings.end() && it->second.is_list) {
                                 list_vars.push_back(v);
+
                                 if (!found) {
                                     rep_count = it->second.items.size();
                                     found = true;
                                 }
+
                                 else if (rep_count != it->second.items.size()) {
                                     throw SchemeException::Expander_Error("Mismatched ellipsis lengths");
                                 }
                             }
                         }
+
                         if (!found) {
                             throw SchemeException::Expander_Error("Ellipsis without repeated pattern variable");
                         }
 
                         std::vector<Datum> layer;
-                        for (size_t k = 0; k < rep_count; k++) {
+                        for (size_t k = 0; k < rep_count; ++k) {
                             Bindings sub = bindings;
                             for (const auto& v : list_vars) {
                                 sub[v] = bindings.at(v).items[k];
                             }
-                            layer.push_back(instantiate(items[i], sub, ellipsis_depth + 1));
+
+                            layer.push_back(instantiate(items[i], sub, ellipsis_depth + 1, is_quoted_position(i)));
                         }
 
                         for (auto& d : layer) {
@@ -400,7 +546,7 @@ namespace Expander {
                     }
                 }
 
-                Datum out_tail = instantiate(tail, bindings, ellipsis_depth);
+                Datum out_tail = instantiate(tail, bindings, ellipsis_depth, quoted || quote_form);
                 return make_list(out, out_tail);
             }
 
@@ -674,51 +820,38 @@ namespace Expander {
                         Bindings bindings;
                         if (match_pattern(pat_args, in_args, lit_set, bindings)) {
                             hygiene_map.clear();
-                            std::vector<std::string> bound;
-                            std::vector<Datum> stack{rule.templ};
 
-                            while (!stack.empty()) {
-                                Datum cur = stack.back();
-                                stack.pop_back();
-
-                                if (!is_pair(cur)) {
-                                    continue;
-                                }
-
-                                std::vector<Datum> cur_items;
-                                Datum cur_tail(NilAccessor::nil_datum());
-                                split_list(cur, cur_items, cur_tail);
-
-                                if (!cur_items.empty() && is_symbol(cur_items[0]) && sym_name(cur_items[0]) == "let" && cur_items.size() >= 2) {
-                                    std::vector<Datum> binds;
-                                    Datum btail(NilAccessor::nil_datum());
-                                    split_list(cur_items[1], binds, btail);
-
-                                    for (const auto& b : binds) {
-                                        std::vector<Datum> pair;
-                                        Datum ptail(NilAccessor::nil_datum());
-                                        split_list(b, pair, ptail);
-                                        if (!pair.empty() && is_symbol(pair[0])) {
-                                            bound.push_back(sym_name(pair[0]));
-                                        }
-                                    }
-                                }
-
-                                for (const auto& x : cur_items) {
-                                    stack.push_back(x);
-                                }
-
-                                if (!is_nil(cur_tail)) {
-                                    stack.push_back(cur_tail);
-                                }
-                            }
+                            std::vector<std::string> bound_vec;
+                            collect_template_binders(rule.templ, bound_vec);
+                            std::unordered_set<std::string> bound(bound_vec.begin(), bound_vec.end());
 
                             for (const auto& name : bound) {
                                 std::string fresh = name + "__" + std::to_string(gensym_counter++);
                                 hygiene_map[name] = fresh;
                                 aliases[fresh] = name;
                             }
-                            
+
+                            std::unordered_set<std::string> reserved;
+                            for (const auto& kv : macros) {
+                                reserved.insert(kv.first);
+                            }
+
+                            std::vector<std::string> free_names;
+                            collect_template_free(rule.templ, bindings, bound, reserved, free_names);
+
+                            std::unordered_set<std::string> seen_free;
+                            for (const auto& name : free_names) {
+                                if (!seen_free.insert(name).second) {
+                                    continue;
+                                }
+                                if (hygiene_map.count(name)) {
+                                    continue;
+                                }
+                                std::string fresh = name + "__" + std::to_string(gensym_counter++);
+                                hygiene_map[name] = fresh;
+                                aliases[fresh] = name;
+                            }
+
                             Datum expanded = instantiate(rule.templ, bindings);
                             hygiene_map.clear();
                             return expand_datum(expanded, depth + 1);

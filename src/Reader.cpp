@@ -347,8 +347,17 @@ namespace Reader {
                     if (c == '.') {
                         stream.get();
                         if (!is_delim_or_eof()) {
-                            throw SchemeException::Reader_Error("Unexpected character after dot");
+                            std::string token = ".";
+                            token += read_token();
+
+                            if (Lexer::validSymbol(token)) {
+                                elements.push_back(Datum(std::make_shared<SymbolDatum>(token)));
+                                continue;
+                            }
+
+                            throw SchemeException::Reader_Error("Invalid token: " + token);
                         }
+
                         if (has_dot || elements.empty()) {
                             throw SchemeException::Reader_Error("Invalid dotted pair");
                         }
@@ -368,6 +377,7 @@ namespace Reader {
                         stream.get();
                         break;
                     }
+                    
                     elements.push_back(read_any());
                 }
                 return make_list(elements, tail);
