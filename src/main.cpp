@@ -4,6 +4,7 @@
 #include "Exception.h"
 #include "Frame.h"
 #include "Reader.h"
+#include "Expander.h"
 
 #include <iostream>
 #include <cctype>
@@ -46,6 +47,9 @@ namespace {
 
 int main()
 {
+    // Bonus 选项 A：尾递归
+
+
     // TODO main interactive loop: connect Reader, Analyzer and Evaluation.
     // After Subtask 5, expand each datum before analysis.
     // std::cerr << "TODO main interactive loop: not implemented\n";
@@ -69,6 +73,8 @@ int main()
         return 1;
     }
 
+    Expander::Expander expander;
+
     Datum source(NilAccessor::nil_datum());
 
     while (true) {
@@ -81,7 +87,14 @@ int main()
                 break;
             }
 
-            auto ast = Analyzer::analyze(source, compile_environment);
+            auto expanded = expander.expand_top_level(source);
+            if (!expanded) {
+                continue;
+            }
+
+            expander.register_aliases(compile_environment);
+
+            auto ast = Analyzer::analyze(*expanded, compile_environment);
             Datum value = Evaluator::evaluate(*ast.get(), *environment, true);
 
             if (value.getType() != Datum_Type::D_Void) {

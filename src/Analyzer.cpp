@@ -133,14 +133,20 @@ namespace AST {
             ASTNode op;
             std::vector<ASTNode> args;
             CallNode(ASTNode o, std::vector<ASTNode> a) : op(std::move(o)), args(std::move(a)) {}
-            EvalResult eval(Frame::Env& env, bool) const override {
-                // eval_not_implemented();
+
+            EvalResult eval(Frame::Env& env, bool tail_position) const override {
                 Datum procedure = std::get<Datum>(op->eval(env, false).result);
+
                 std::vector<Datum> evaluated;
                 evaluated.reserve(args.size());
                 for (const auto& arg : args) {
                     evaluated.push_back(std::get<Datum>(arg->eval(env, false).result));
                 }
+
+                if (tail_position) {
+                    return EvalResult::tail_call(procedure, std::move(evaluated), env.shared_from_this());
+                }
+
                 return EvalResult(Evaluator::apply(procedure, evaluated, env));
             }
         };

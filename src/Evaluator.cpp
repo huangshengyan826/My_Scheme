@@ -218,23 +218,46 @@ namespace Evaluator {
             frame->add(list);
         }
 
-        Datum result(NilAccessor::nil_datum());
-        for (size_t i = 0; i < body.size(); i++) {
-            result = Evaluator::evaluate(*body[i].get(), *frame, false);
+        if (body.empty()) {
+            return EvalResult(Datum(std::make_shared<VoidDatum>()));
         }
 
-        return EvalResult(result);
+        for (size_t i = 0; i + 1 < body.size(); i++) {
+            (void)Evaluator::evaluate(*body[i].get(), *frame, false);
+        }
+
+        return body.back()->eval(*frame, true);
+    }
+
+    namespace {
+        Datum force_value(EvalResult result)
+        {
+            while (auto* tail = std::get_if<TailCall>(&result.result)) {
+                Datum procedure = tail->procedure;
+                std::vector<Datum> arguments = std::move(tail->arguments);
+                std::shared_ptr<Env> environment = std::move(tail->environment);
+
+                if (procedure.getType() != Datum_Type::D_Primitive && procedure.getType() != Datum_Type::D_Closure) {
+                    type_error("Attempt to call non-procedure");
+                }
+
+                if (!environment) {
+                    throw SchemeException::Evaluator_Error("Tail call without environment");
+                }
+
+                auto proc = std::static_pointer_cast<ProcedureDatum>(procedure.base);
+                result = proc->apply(arguments, *environment);
+            }
+
+            return std::get<Datum>(result.result);
+        }
     }
 
     Datum evaluate(const ASTNodeBase& node, Env& env, bool tail_position)
     {
         // TODO Evaluation: evaluate an AST, including tail calls if implemented.
         // evaluation_not_implemented();
-        EvalResult result = node.eval(env, tail_position);
-        if (auto value = std::get_if<Datum>(&result.result)) {
-            return *value;
-        }
-        throw SchemeException::Evaluator_Error("TailCall is not supported");
+        return force_value(node.eval(env, tail_position));
     }
 
     Datum apply(const Datum& procedure, const std::vector<Datum>& arguments, Env& env)
@@ -246,12 +269,7 @@ namespace Evaluator {
         }
 
         auto proc = std::static_pointer_cast<ProcedureDatum>(procedure.base);
-        EvalResult result = proc->apply(arguments, env);
-        if (auto value = std::get_if<Datum>(&result.result)) {
-            return *value;
-        }
-
-        throw SchemeException::Evaluator_Error("TailCall is not supported");
+        return force_value(proc->apply(arguments, env));
     }
 
     std::shared_ptr<Env> make_global_environment(CompileEnv& compile_env)
